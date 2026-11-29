@@ -836,6 +836,17 @@ impl Ov {
     }
 
     fn target(&mut self, p: (f64, f64), rings: u8, now: u64) {
+        if render::cursor_speed() == render::CursorSpeed::Instant {
+            // Instant: no glide and no queue; frame() moves the layer on its next pass.
+            let a = &mut self.arrow;
+            a.glide = None;
+            a.queue.clear();
+            a.pos = p;
+            if rings > 0 {
+                self.start_ripple(p, rings, now);
+            }
+            return;
+        }
         let a = &mut self.arrow;
         match &a.glide {
             Some((g, r)) if !g.done(now) => {
@@ -890,7 +901,9 @@ impl Ov {
             if g.done(now) {
                 self.arrow.pos = g.p1;
                 arrived = Some((g.p1, r));
-                self.arrow.glide = self.arrow.queue.pop_front().map(|t| (Glide::new(g.p1, (0.0, 0.0), t.p, now), t.rings));
+                let next = self.arrow.queue.pop_front();
+                let backlog = self.arrow.queue.len();
+                self.arrow.glide = next.map(|t| (Glide::paced(g.p1, (0.0, 0.0), t.p, now, backlog), t.rings));
             }
         }
         if let Some((p, r)) = arrived {

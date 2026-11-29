@@ -119,6 +119,7 @@ fn control(a: &Args) -> ToolResult {
                 "wait_seconds": st.as_ref().map(|s| s.wait_seconds).unwrap_or(0.0),
                 "overlay_excluded_from_capture": ctl.map(|c| c.affinity_ok()),
                 "cursor": [c.x, c.y],
+                "cursor_speed": wm_control::render::cursor_speed().name(),
                 "foreground": fg,
                 "displays": displays,
                 "version": crate::VERSION,
@@ -143,7 +144,19 @@ fn control(a: &Args) -> ToolResult {
             let width = a.i64(&["width"])?.map(|v| v as i32).unwrap_or(768);
             Ok(Out::text(wm_sys::apps::dock(w.hwnd, &side, width)?))
         }
-        o => bail!("unknown Control action \"{o}\" (status, release, dock, undock)"),
+        "cursor_speed" => {
+            use wm_control::render::{CursorSpeed, cursor_speed, set_cursor_speed};
+            if let Some(text) = a.str(&["speed"]).filter(|s| !s.trim().is_empty()) {
+                let speed = CursorSpeed::parse(&text)
+                    .ok_or_else(|| anyhow!("unknown cursor speed \"{text}\" (normal, instant)"))?;
+                set_cursor_speed(speed);
+            }
+            Ok(Out::text(format!(
+                "AI arrow speed: {} (normal glides smoothly, instant jumps straight to each point).",
+                cursor_speed().name()
+            )))
+        }
+        o => bail!("unknown Control action \"{o}\" (status, release, dock, undock, cursor_speed)"),
     }
 }
 

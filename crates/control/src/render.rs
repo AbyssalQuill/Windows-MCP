@@ -565,15 +565,69 @@ pub fn ripple(out: &mut [u8], size: i32, scale: f64, rings: &[f64]) {
 
 // ------------------------------------------------------------------ motion
 
-/// Glide duration for a distance in px: clamp(55 + 0.09*dist, 70, 160) ms.
-pub fn glide_ms(dist: f64) -> f64 {
-    (55.0 + 0.09 * dist).clamp(70.0, 160.0)
+/// How the AI arrow reaches a new point. Real input never waits for the arrow, so this only
+/// changes what the user sees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorSpeed {
+    /// Glides smoothly at a pace the eye can follow (default).
+    Normal,
+    /// Jumps straight to the target; click ripples play at once.
+    Instant,
 }
 
-/// Cubic Hermite glide ending at rest. From rest its initial tangent is
-/// 3*delta, which makes it exactly ease-out cubic; when retargeted
-/// mid-flight it starts from the current position, blending the current
-/// velocity into the tangent so the arrow never jumps or snaps direction.
+impl CursorSpeed {
+    pub fn parse(text: &str) -> Option<CursorSpeed> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "normal" | "普通" | "普通档" => Some(CursorSpeed::Normal),
+            "instant" | "瞬时" | "瞬时档" => Some(CursorSpeed::Instant),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            CursorSpeed::Normal => "normal",
+            CursorSpeed::Instant => "instant",
+        }
+    }
+}
+
+// 0 = not read yet (WINMCP_CURSOR_SPEED decides), 1 = normal, 2 = instant.
+static CURSOR_SPEED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn cursor_speed() -> CursorSpeed {
+    use std::sync::atomic::Ordering::Relaxed;
+    match CURSOR_SPEED.load(Relaxed) {
+        1 => CursorSpeed::Normal,
+        2 => CursorSpeed::Instant,
+        _ => {
+            let speed = wm_core::util::env_str("WINMCP_CURSOR_SPEED")
+                .and_then(|s| CursorSpeed::parse(&s))
+                .unwrap_or(CursorSpeed::Normal);
+            set_cursor_speed(speed);
+            speed
+        }
+    }
+}
+
+pub fn set_cursor_speed(speed: CursorSpeed) {
+    let v = match speed {
+        CursorSpeed::Normal => 1,
+        CursorSpeed::Instant => 2,
+    };
+    CURSOR_SPEED.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Glide duration for a distance in px: clamp(220 + 0.12*dist, 260, 520) ms. Short hops still
+/// take about a quarter second, so each one reads as a deliberate move rather than a flick, and a
+/// cross-screen move stays about half a second.
+pub fn glide_ms(dist: f64) -> f64 {
+    (220.0 + 0.12 * dist).clamp(260.0, 520.0)
+}
+
+/// Cubic Hermite glide ending at rest. From rest both tangents are zero, which makes it the
+/// ease-in-out cubic 3s² − 2s³: the arrow accelerates gently, peaks mid-way and settles without a
+/// jolt at either end. When retargeted mid-flight it starts from the current position with the
+/// current velocity as its tangent, so neither the position nor the speed jumps.
 #[derive(Clone, Copy, Debug)]
 pub struct Glide {
     p0: (f64, f64),
@@ -585,19 +639,26 @@ pub struct Glide {
 
 impl Glide {
     pub fn new(from: (f64, f64), vel: (f64, f64), to: (f64, f64), now: u64) -> Glide {
+        Glide::paced(from, vel, to, now, 0)
+    }
+
+    /// Like `new`, with `backlog` more targets already waiting. Real input never waits for the
+    /// arrow, so after a burst of clicks it would trail far behind; each waiting target divides
+    /// the glide time by one more, down to 120 ms.
+    pub fn paced(from: (f64, f64), vel: (f64, f64), to: (f64, f64), now: u64, backlog: usize) -> Glide {
         let (dx, dy) = (to.0 - from.0, to.1 - from.1);
         let dist = dx.hypot(dy);
-        let dur = glide_ms(dist) / 1000.0;
-        let ease = (3.0 * dx, 3.0 * dy);
+        let dur = (glide_ms(dist) / (1 + backlog) as f64).max(120.0) / 1000.0;
+        // The tangent is the current velocity in curve units (px per whole glide). A sharp turn
+        // at speed would overshoot far past the new target, so the carried speed is capped.
         let (mut vx, mut vy) = (vel.0 * dur, vel.1 * dur);
         let vl = vx.hypot(vy);
-        let cap = 3.0 * dist + 30.0;
+        let cap = 1.5 * dist + 30.0;
         if vl > cap {
             vx *= cap / vl;
             vy *= cap / vl;
         }
-        let m0 = if vl < 1e-6 { ease } else { (0.5 * ease.0 + 0.5 * vx, 0.5 * ease.1 + 0.5 * vy) };
-        Glide { p0: from, m0, p1: to, t0: now, dur_ns: (dur * 1e9) as u64 }
+        Glide { p0: from, m0: (vx, vy), p1: to, t0: now, dur_ns: (dur * 1e9) as u64 }
     }
     fn s(&self, now: u64) -> f64 {
         (now.saturating_sub(self.t0) as f64 / self.dur_ns.max(1) as f64).clamp(0.0, 1.0)
@@ -648,22 +709,37 @@ mod tests {
     }
 
     #[test]
-    fn glide_is_ease_out_and_continuous() {
+    fn glide_is_ease_in_out_and_continuous() {
         let g = Glide::new((0.0, 0.0), (0.0, 0.0), (1000.0, 0.0), 0);
-        assert_eq!(g.duration_ms(), 145.0);
+        assert_eq!(g.duration_ms(), 340.0);
+        // Starts and ends at rest, half-way at the midpoint.
+        assert_eq!(g.vel(0), (0.0, 0.0));
+        assert!(g.vel(g.dur_ns - 1).0.abs() < 1.0);
         let mid = g.dur_ns / 2;
-        let x = g.pos(mid).0;
-        assert!((x - 1000.0 * ease_out_cubic(0.5)).abs() < 1e-6);
+        assert!((g.pos(mid).0 - 500.0).abs() < 1e-6);
+        // Peak speed is 1.5x the average: 1000 px / 0.34 s * 1.5.
+        assert!((g.vel(mid).0 - 1000.0 / 0.34 * 1.5).abs() < 1.0);
         assert_eq!(g.pos(g.dur_ns), (1000.0, 0.0));
-        // retarget mid-flight: no position jump
-        let p = g.pos(mid);
-        let v = g.vel(mid);
-        let g2 = Glide::new(p, v, (0.0, 500.0), mid);
-        let q = g2.pos(mid);
+        // Retarget mid-flight: neither the position nor the velocity jumps.
+        let (p, v) = (g.pos(mid), g.vel(mid));
+        let g2 = Glide::new(p, v, (1500.0, 300.0), mid);
+        let (q, w) = (g2.pos(mid), g2.vel(mid));
         assert!((q.0 - p.0).abs() < 1e-9 && (q.1 - p.1).abs() < 1e-9);
-        assert_eq!(g2.pos(mid + g2.dur_ns), (0.0, 500.0));
-        assert_eq!(glide_ms(0.0), 70.0);
-        assert_eq!(glide_ms(5000.0), 160.0);
+        let same = (w.0 - v.0).abs() < 1.0 && (w.1 - v.1).abs() < 1.0;
+        assert!(same, "velocity jumped from {v:?} to {w:?}");
+        assert_eq!(g2.pos(mid + g2.dur_ns), (1500.0, 300.0));
+        // A backlog of queued targets shortens each glide, down to 120 ms.
+        assert_eq!(Glide::paced((0.0, 0.0), (0.0, 0.0), (1000.0, 0.0), 0, 1).duration_ms(), 170.0);
+        assert_eq!(Glide::paced((0.0, 0.0), (0.0, 0.0), (10.0, 0.0), 0, 7).duration_ms(), 120.0);
+        assert_eq!(glide_ms(0.0), 260.0);
+        assert_eq!(glide_ms(5000.0), 520.0);
+    }
+
+    #[test]
+    fn cursor_speed_names() {
+        assert_eq!(CursorSpeed::parse(" Instant "), Some(CursorSpeed::Instant));
+        assert_eq!(CursorSpeed::parse("普通档"), Some(CursorSpeed::Normal));
+        assert_eq!(CursorSpeed::parse("fast"), None);
     }
 
     #[test]

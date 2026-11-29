@@ -53,11 +53,12 @@ fn defs() -> Vec<ToolDef> {
             name: "Control",
             kind: Kind::System,
             read_only: false,
-            description: "Desktop control status and the watch-me workflow. action=status: owner of the desktop (ai/user/ready/takeover_pending/unavailable), wait_seconds, displays (index, bounds, work area, DPI scale), cursor, foreground window. action=release: end the AI lease now (border fades, user input restored). action=dock: dock the Claude window to the right (or left) of the screen at its minimum width so the user can watch while you work; action=undock: maximize it again. Never takes the lease.",
+            description: "Desktop control status and the watch-me workflow. action=status: owner of the desktop (ai/user/ready/takeover_pending/unavailable), wait_seconds, displays (index, bounds, work area, DPI scale), cursor, foreground window. action=release: end the AI lease now (border fades, user input restored). action=dock: dock the Claude window to the right (or left) of the screen at its minimum width so the user can watch while you work; action=undock: maximize it again. action=cursor_speed: show or set (speed) how the on-screen AI arrow moves, normal (smooth glide, the default) or instant (jumps); it never delays the real input. Never takes the lease.",
             schema: || {
                 obj(
                     json!({
-                        "action": {"type": "string", "enum": ["status", "release", "dock", "undock"], "default": "status"},
+                        "action": {"type": "string", "enum": ["status", "release", "dock", "undock", "cursor_speed"], "default": "status"},
+                        "speed": {"type": "string", "enum": ["normal", "instant"], "description": "With action=cursor_speed: the AI arrow speed to use from now on."},
                         "side": {"type": "string", "enum": ["right", "left"], "default": "right"},
                         "width": {"type": "integer", "description": "Docked width in physical px (default 768, Claude's minimum)."},
                         "window": {"type": "string", "description": "Window to dock instead of Claude (title, process or hwnd)."}
