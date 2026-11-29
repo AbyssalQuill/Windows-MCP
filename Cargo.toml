@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/capture",
+    "crates/control",
+    "crates/uia",
+    "crates/input",
+    "crates/sys",
+    "crates/server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+wm-core = { path = "crates/core" }
+wm-capture = { path = "crates/capture" }
+wm-control = { path = "crates/control" }
+wm-uia = { path = "crates/uia" }
+wm-input = { path = "crates/input" }
+wm-sys = { path = "crates/sys" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+png = "0.18"
+fdeflate = "0.3"
+jpeg-encoder = { version = "0.7", features = ["simd"] }
+fast_image_resize = "6"
+windows = "0.62"
+windows-core = "0.62"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

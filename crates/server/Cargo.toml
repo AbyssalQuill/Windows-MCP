@@ -1,0 +1,27 @@
+[package]
+name = "winmcp"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+wm-core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+wm-capture.workspace = true
+wm-control.workspace = true
+wm-uia.workspace = true
+wm-input.workspace = true
+wm-sys.workspace = true
+base64.workspace = true
+crossbeam-channel.workspace = true
+
+[[bin]]
+name = "winmcp"
+path = "src/main.rs"
+
+[dependencies.windows]
+workspace = true
+features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"]
