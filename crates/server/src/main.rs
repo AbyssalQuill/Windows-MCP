@@ -50,6 +50,15 @@ pub fn log_debug(msg: &str) {
 const INSTRUCTIONS: &str = "Fast Windows desktop control (Rust). Look with Screenshot (fast image; hides the Claude window by default) or Snapshot (UI Automation tree with [#id] element ids). Act with Click/Type/Scroll/Move/Shortcut using loc=[x,y] or id=N from the latest Snapshot, or run several steps in one call with Actions. Element runs UIA patterns (invoke, toggle, set_value, ...) without moving the mouse. App launches/switches/docks windows, Browser and Terminal drive browsers and shells. Coordinates are physical screen pixels. While the AI acts an orange border is shown and the user's physical input is paused; moving the mouse hands control back to the user (tool calls then fail with USER_CONTROL until they stop).";
 
 fn main() {
+    // Guard mode (started by services::controller): wait for the server to exit, then make
+    // sure the system pointer is visible again even if the server was killed mid-lease.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--cursor-guard") {
+        if let Some(pid) = args.get(2).and_then(|p| p.parse().ok()) {
+            wm_control::syscursor::guard(pid);
+        }
+        return;
+    }
     wm_core::win::init_process();
     services::start_background();
 

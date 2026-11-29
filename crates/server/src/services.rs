@@ -17,6 +17,30 @@ pub fn capturer() -> &'static Capturer {
     CAPTURER.get_or_init(Capturer::new)
 }
 
+/// Start `winmcp --cursor-guard <pid>`, which restores the system pointer once this process
+/// exits. MCP hosts often run servers in a kill-on-close job, so the guard first tries to break
+/// away from it; otherwise it would die together with the server it is meant to clean up after.
+fn spawn_cursor_guard() {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    let Ok(exe) = std::env::current_exe() else { return };
+    wm_control::syscursor::init_marker();
+    let start = |flags: u32| {
+        Command::new(&exe)
+            .args(["--cursor-guard", &std::process::id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(flags)
+            .spawn()
+    };
+    if start(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB).is_err() {
+        let _ = start(CREATE_NO_WINDOW);
+    }
+}
+
 /// None when disabled with WINMCP_CONTROL=0.
 pub fn controller() -> Option<&'static Arc<Controller>> {
     CONTROLLER
@@ -24,7 +48,11 @@ pub fn controller() -> Option<&'static Arc<Controller>> {
             if !wm_core::util::env_bool("WINMCP_CONTROL", true) {
                 return None;
             }
-            let c = Controller::start(ControlConfig::from_env());
+            let cfg = ControlConfig::from_env();
+            if cfg.overlay && cfg.hide_cursor {
+                spawn_cursor_guard();
+            }
+            let c = Controller::start(cfg);
             c.subscribe(Box::new(|ev| {
                 crate::send(&json!({
                     "jsonrpc": "2.0",

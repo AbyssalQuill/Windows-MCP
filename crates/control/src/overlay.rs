@@ -26,6 +26,7 @@ use wm_core::{Monitor, Point, PointerEvent};
 
 use crate::hooks::WM_WAKE;
 use crate::render::{self, BorderArt, ComposeState, Glide, Mix, Sprite};
+use crate::syscursor;
 use crate::state::{MS, SEC, St, now_ns};
 
 pub(crate) enum Cmd {
@@ -263,6 +264,40 @@ impl Layer {
             u.set(v);
         });
         self.sca = sca;
+    }
+    /// Upload the whole bitmap and move the window in the same call, so a new frame never shows
+    /// at the old position or the old frame at the new one.
+    fn push_at(&mut self, sca: u8, x: i32, y: i32) {
+        let size = SIZE { cx: self.w, cy: self.h };
+        let src = POINT { x: 0, y: 0 };
+        let dst = POINT { x, y };
+        let bf = Self::blend(sca);
+        let info = UPDATELAYEREDWINDOWINFO {
+            cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+            hdcDst: HDC::default(),
+            pptDst: &dst,
+            psize: &size,
+            hdcSrc: self.dc,
+            pptSrc: &src,
+            crKey: COLORREF(0),
+            pblend: &bf,
+            dwFlags: ULW_ALPHA,
+            prcDirty: std::ptr::null(),
+        };
+        let t0 = now_ns();
+        unsafe {
+            let _ = UpdateLayeredWindowIndirect(self.hwnd, &info);
+        }
+        ULW.with(|u| {
+            let mut v = u.get();
+            v[2] += 1;
+            v[3] += now_ns() - t0;
+            v[4] += (self.w * self.h) as u64;
+            u.set(v);
+        });
+        self.sca = sca;
+        self.x = x;
+        self.y = y;
     }
     /// Constant-alpha change only: no bitmap upload.
     fn alpha(&mut self, sca: u8) {
@@ -544,6 +579,13 @@ struct Arrow {
     glide: Option<(Glide, u8)>,
     queue: VecDeque<Target>,
     alpha: Anim,
+    /// Head tilt, the sprite step on screen, and rotated sprites rendered so far at this scale.
+    tilt: render::Tilt,
+    bucket: i32,
+    sprites: std::collections::HashMap<i32, Vec<u8>>,
+    prerender: Option<std::sync::mpsc::Receiver<(i32, Vec<u8>)>>,
+    /// When the arrow last came to rest (drives the idle nod).
+    rest_since: u64,
 }
 
 struct Ripple {
@@ -616,6 +658,24 @@ impl Ov {
             self.arrow.layer = Some(l);
             self.arrow.hot = sp.hot;
             self.arrow.sprite_scale = scale;
+            // Render every tilt step on a helper thread (about 0.9 ms each, once per DPI). The
+            // overlay thread must keep its heartbeat, so it only collects finished sprites in
+            // frame(), and draws a missing one itself in the rare case a glide gets there first.
+            self.arrow.sprites.clear();
+            self.arrow.sprites.insert(0, sp.px);
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.arrow.prerender = Some(rx);
+            let _ = std::thread::Builder::new().name("wm-control-arrow-sprites".into()).spawn(move || {
+                let max = (render::MAX_TILT / render::TILT_STEP).ceil() as i32 + 1;
+                // Nearest steps first: those are the ones the next glide reaches soonest.
+                for b in (1..=max).flat_map(|b| [b, -b]) {
+                    let px = render::arrow_tilted(scale, b as f64 * render::TILT_STEP).px;
+                    if tx.send((b, px)).is_err() {
+                        return;
+                    }
+                }
+            });
+            self.arrow.bucket = 0;
         }
     }
 
@@ -743,6 +803,8 @@ impl Ov {
         self.arrow.in_lease = false;
         self.arrow.glide = None;
         self.arrow.queue.clear();
+        self.arrow.tilt = render::Tilt::default();
+        syscursor::restore();
         self.visible = false;
         self.h.visible.store(false, Release);
     }
@@ -780,18 +842,23 @@ impl Ov {
                                 if let Some(l) = &mut self.arrow.layer {
                                     l.show();
                                 }
+                                syscursor::hide();
                             }
                         }
                         self.ack(generation);
                     }
+                    // The user is taking over or the lease ended: their pointer comes back at
+                    // once, while the AI arrow fades out.
                     St::Pending => {
                         self.colour.go(1.0, 120.0);
                         self.arrow.alpha.go(0.0, 120.0);
+                        syscursor::restore();
                     }
                     _ => {
                         self.vis.go(0.0, 180.0);
                         self.arrow.alpha.go(0.0, 180.0);
                         self.arrow.queue.clear();
+                        syscursor::restore();
                     }
                 }
             }
@@ -819,7 +886,10 @@ impl Ov {
                         l.move_to(px, py);
                         l.show();
                     }
+                    self.arrow.rest_since = now;
                     self.reassert_topmost();
+                    // From here on the arrow stands in for the system pointer.
+                    syscursor::hide();
                 }
                 let pt = |p: Point| (p.x as f64, p.y as f64);
                 match ev {
@@ -842,6 +912,7 @@ impl Ov {
             a.glide = None;
             a.queue.clear();
             a.pos = p;
+            a.rest_since = now;
             if rings > 0 {
                 self.start_ripple(p, rings, now);
             }
@@ -896,10 +967,13 @@ impl Ov {
         }
         // Arrow glide.
         let mut arrived: Option<((f64, f64), u8)> = None;
+        let mut vx = 0.0;
         if let Some((g, r)) = self.arrow.glide {
             self.arrow.pos = g.pos(now);
+            vx = g.vel(now).0;
             if g.done(now) {
                 self.arrow.pos = g.p1;
+                self.arrow.rest_since = now;
                 arrived = Some((g.p1, r));
                 let next = self.arrow.queue.pop_front();
                 let backlog = self.arrow.queue.len();
@@ -916,10 +990,45 @@ impl Ov {
         let (hx, hy) = self.arrow.hot;
         let pos = self.arrow.pos;
         let hide_arrow = self.arrow.alpha.settled() && self.arrow.alpha.v == 0.0;
-        if let Some(l) = &mut self.arrow.layer {
+        // Head tilt: lean into the motion while gliding, idle nod at rest.
+        let target = if self.arrow.glide.is_some() {
+            render::motion_tilt(vx)
+        } else {
+            render::idle_tilt(now.saturating_sub(self.arrow.rest_since) as f64 / 1e9)
+        };
+        self.arrow.tilt.step(target, dt);
+        let bucket = self.arrow.tilt.bucket();
+        let scale = self.arrow.sprite_scale;
+        let a = &mut self.arrow;
+        if let Some(rx) = &a.prerender {
+            loop {
+                match rx.try_recv() {
+                    Ok((b, px)) => {
+                        a.sprites.entry(b).or_insert(px);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        a.prerender = None;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(l) = &mut a.layer {
             if l.shown {
-                l.move_to(pos.0.round() as i32 - hx, pos.1.round() as i32 - hy);
-                l.alpha(a_sca);
+                let (x, y) = (pos.0.round() as i32 - hx, pos.1.round() as i32 - hy);
+                if bucket != a.bucket {
+                    let px = a
+                        .sprites
+                        .entry(bucket)
+                        .or_insert_with(|| render::arrow_tilted(scale, bucket as f64 * render::TILT_STEP).px);
+                    l.buf().copy_from_slice(px);
+                    l.push_at(a_sca, x, y);
+                    a.bucket = bucket;
+                } else {
+                    l.move_to(x, y);
+                    l.alpha(a_sca);
+                }
                 if hide_arrow {
                     l.hide();
                 }
@@ -980,6 +1089,11 @@ fn run(h: Arc<OverlayHandle>, rx: Receiver<Cmd>) {
             glide: None,
             queue: VecDeque::new(),
             alpha: Anim { v: 0.0, target: 0.0, rate: 0.01 },
+            tilt: render::Tilt::default(),
+            bucket: 0,
+            sprites: std::collections::HashMap::new(),
+            prerender: None,
+            rest_since: 0,
         },
         ripple: Ripple { layer: None, scale: 0.0, starts: Vec::new() },
         generation: 0,
@@ -1105,5 +1219,6 @@ fn run(h: Arc<OverlayHandle>, rx: Receiver<Cmd>) {
             let _ = DestroyWindow(s);
         }
         let _ = UnregisterClassW(CLASS, Some(hinst));
+        syscursor::restore();
     }
 }

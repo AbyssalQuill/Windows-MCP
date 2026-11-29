@@ -120,6 +120,7 @@ fn control(a: &Args) -> ToolResult {
                 "overlay_excluded_from_capture": ctl.map(|c| c.affinity_ok()),
                 "cursor": [c.x, c.y],
                 "cursor_speed": wm_control::render::cursor_speed().name(),
+                "system_cursor_hidden": wm_control::syscursor::hidden(),
                 "foreground": fg,
                 "displays": displays,
                 "version": crate::VERSION,

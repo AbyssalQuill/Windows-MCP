@@ -182,6 +182,21 @@ fn main() {
         blit(&mut asheet, aw, i * (n * z + 4), 0, &zt, n * z, n * z);
     }
     save("arrow.png", aw, n * z, &asheet);
+    // Head tilts: full left, half left, upright, half right, full right (3x, light background).
+    {
+        let z = 3usize;
+        let tilts = [-1.0, -0.5, 0.0, 0.5, 1.0].map(|k| k * render::MAX_TILT);
+        let tw = (n * z + 4) * tilts.len();
+        let mut tsheet = vec![128u8; tw * n * z * 3];
+        for (i, &tilt) in tilts.iter().enumerate() {
+            let sp = render::arrow_tilted(1.25, tilt);
+            let mut tile: Vec<u8> = (0..n * n).flat_map(|_| [246u8, 246, 246]).collect();
+            over(&mut tile, n, 0, 0, n, n, &sp.px, 1.0);
+            let zt = crop(&tile, n, 0, 0, n, n, z);
+            blit(&mut tsheet, tw, i * (n * z + 4), 0, &zt, n * z, n * z);
+        }
+        save("arrow_tilts.png", tw, n * z, &tsheet);
+    }
     let z = 3usize;
     let rw = (n * z + 4) * 4;
     let mut rsheet = vec![128u8; rw * n * z * 3];

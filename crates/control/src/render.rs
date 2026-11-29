@@ -426,9 +426,16 @@ pub struct Sprite {
     pub px: Vec<u8>,
 }
 
-/// Arrow outline at 100 % (tip at the origin, about 30 px tall).
-const ARROW: [(f32, f32); 7] =
-    [(0.0, 0.0), (0.0, 25.5), (6.2, 19.6), (10.4, 29.4), (14.6, 27.6), (10.5, 18.3), (18.4, 18.3)];
+/// Arrowhead outline at 100 % (tip at the origin): a dart with no tail, symmetric about the
+/// classic pointer's axis (22.5 degrees right of straight down). Both wings are 21 px from the
+/// tip, and the notch sits on the axis at about 0.65 of the wings' depth, which keeps it
+/// reading as a pointer rather than a triangle. Corners are rounded by `ROUND` when drawn.
+const ARROW: [(f32, f32); 4] = [(0.0, 0.0), (0.0, 21.0), (5.05, 12.2), (14.85, 14.85)];
+/// Edges lit by the inner highlight: the left edge and the upper wing edge.
+const LIT_EDGES: [usize; 2] = [0, 3];
+const ARROW_HEIGHT: f32 = 21.0;
+/// Corner radius, px at 100 %: soft corners all round, tip included.
+const ROUND: f32 = 2.0;
 
 fn seg_dist(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
     let (vx, vy) = (b.0 - a.0, b.1 - a.1);
@@ -478,17 +485,52 @@ fn premul_px(px: [f32; 4]) -> [u8; 4] {
     [q(px[2]), q(px[1]), q(px[0]), (a * 255.0).round() as u8]
 }
 
-/// White-gold AI arrow (DESIGN §3): gradient fill, 1.6 px gold outline,
-/// upper-left inner highlight, soft drop shadow and a faint orange glow.
-/// Anti-aliased analytically from the polygon distance field, 64x64 x scale.
+/// Drawing scale of the outline above. Without the tail the arrow is already smaller than the
+/// first 30 px design, so it is drawn at full size.
+const ARROW_SIZE: f32 = 1.0;
+
+/// Largest head tilt while moving, radians (about 52 degrees).
+pub const MAX_TILT: f64 = 0.90;
+/// Rotated sprites are cached per step of this size, radians (0.5 degrees).
+pub const TILT_STEP: f64 = std::f64::consts::PI / 360.0;
+
+/// White-gold AI arrow (DESIGN §3), upright.
 pub fn arrow(scale: f64) -> Sprite {
-    let s = scale as f32;
+    arrow_tilted(scale, 0.0)
+}
+
+/// White-gold AI arrow (DESIGN §3): gradient fill, 1.6 px gold outline,
+/// upper-left inner highlight, soft drop shadow and a faint orange glow, rotated by `tilt`
+/// radians around its tip (positive turns clockwise on screen). The shadow stays below and to
+/// the right, as if lit from above. Anti-aliased analytically from the polygon distance field,
+/// 64x64 x scale, with room around the tip for the largest tilt.
+pub fn arrow_tilted(scale: f64, tilt: f64) -> Sprite {
+    let s = scale as f32 * ARROW_SIZE;
     let size = (64.0 * scale).round() as i32;
-    let hot = ((10.0 * scale).round() as i32, (8.0 * scale).round() as i32);
-    let pts: Vec<(f32, f32)> = ARROW.iter().map(|&(x, y)| (hot.0 as f32 + x * s, hot.1 as f32 + y * s)).collect();
-    let height = 29.4 * s;
+    // The tip sits left of centre so the body has room to swing either way at full tilt.
+    let hot = ((28.0 * scale).round() as i32, (14.0 * scale).round() as i32);
+    let round = ROUND * s;
+    // Rounding grows the outline by `round` and turns the tip into an arc whose apex lies
+    // `round` out along the tip's bisector. Shifting the polygon that far inwards puts the apex,
+    // the point the user reads as "the tip", exactly on the hotspot.
+    let bis = {
+        let (a, b) = (ARROW[1], ARROW[3]);
+        let (la, lb) = (a.0.hypot(a.1), b.0.hypot(b.1));
+        let (x, y) = (a.0 / la + b.0 / lb, a.1 / la + b.1 / lb);
+        let l = x.hypot(y);
+        (x / l, y / l)
+    };
+    let (ox, oy) = (hot.0 as f32 + bis.0 * round, hot.1 as f32 + bis.1 * round);
+    let pts: Vec<(f32, f32)> = ARROW.iter().map(|&(x, y)| (ox + x * s, oy + y * s)).collect();
+    // Each pixel is mapped back into the upright arrow's frame by the inverse rotation.
+    let (sin, cos) = (-(tilt as f32)).sin_cos();
+    let (hx, hy) = (hot.0 as f32, hot.1 as f32);
+    let upright = |p: (f32, f32)| {
+        let (dx, dy) = (p.0 - hx, p.1 - hy);
+        (hx + dx * cos - dy * sin, hy + dx * sin + dy * cos)
+    };
+    let height = ARROW_HEIGHT * s;
     let outline = 1.6 * s;
-    let round = 0.55 * s;
     let (sox, soy, sigma) = (1.5 * s, 2.5 * s, 1.5 * s);
     let gold = f3([0xC9, 0x97, 0x3A]);
     let hi = f3([0xF6, 0xD5, 0x8A]);
@@ -498,10 +540,11 @@ pub fn arrow(scale: f64) -> Sprite {
     let mut px = Vec::with_capacity((size * size * 4) as usize);
     for y in 0..size {
         for x in 0..size {
-            let p = (x as f32 + 0.5, y as f32 + 0.5);
+            let screen = (x as f32 + 0.5, y as f32 + 0.5);
+            let p = upright(screen);
             let (sd0, edge) = poly_sdf(p, &pts);
             let sd = sd0 - round;
-            let (sds, _) = poly_sdf((p.0 - sox, p.1 - soy), &pts);
+            let (sds, _) = poly_sdf(upright((screen.0 - sox, screen.1 - soy)), &pts);
             let mut c = [0.0f32; 4];
             // faint outer glow
             let g = if sd > 0.0 { (-(sd / (3.2 * s)).powi(2)).exp() } else { 1.0 };
@@ -517,7 +560,7 @@ pub fn arrow(scale: f64) -> Sprite {
                 let t = clamp01((p.1 - hot.1 as f32) / height);
                 over(&mut c, lerp3(top, bottom, t), cov_in);
                 // 1 px highlight just inside the outline on the upper-left side
-                if edge == 0 || edge == 6 {
+                if LIT_EDGES.contains(&edge) {
                     let band = clamp01(1.0 - ((sd + outline + 0.5).abs() - 0.5).max(0.0));
                     let fade = clamp01(1.15 - t * 1.6);
                     over(&mut c, hi, band * fade * 0.9);
@@ -617,6 +660,61 @@ pub fn set_cursor_speed(speed: CursorSpeed) {
     CURSOR_SPEED.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Head tilt for a horizontal velocity in px/s: the head leans into the direction of travel
+/// (moving right turns it clockwise) and saturates smoothly at `MAX_TILT`.
+pub fn motion_tilt(vx: f64) -> f64 {
+    MAX_TILT * (vx / 1100.0).tanh()
+}
+
+/// Head tilt while the arrow rests, `t` seconds after it arrived: a barely visible sway, and
+/// every 4.2 s a short nod (up over 0.4 s, hold 0.3 s, back over 0.55 s), so a waiting arrow
+/// still looks alive. It always turns around the tip, so the point never leaves its target.
+pub fn idle_tilt(t: f64) -> f64 {
+    let c = t.max(0.0) % 4.2;
+    let nod = if c < 2.6 {
+        0.0
+    } else if c < 3.0 {
+        smoothstep((c - 2.6) / 0.4)
+    } else if c < 3.3 {
+        1.0
+    } else if c < 3.85 {
+        1.0 - smoothstep((c - 3.3) / 0.55)
+    } else {
+        0.0
+    };
+    let sway = 0.02 * (t * 2.2).sin() * (t / 0.6).min(1.0);
+    sway + 0.30 * nod
+}
+
+/// Head tilt state, radians: a critically damped spring (no overshoot, settles in about
+/// 0.45 s) that follows `motion_tilt` or `idle_tilt`, so the head never snaps.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tilt {
+    pub angle: f64,
+    rate: f64,
+}
+
+impl Tilt {
+    // Soft enough that the head swings rather than snaps (settles in about 0.45 s).
+    const OMEGA: f64 = 10.0;
+
+    /// Advance by `dt_ms` towards `target` (exact solution of the spring for that step).
+    pub fn step(&mut self, target: f64, dt_ms: f64) {
+        let dt = (dt_ms / 1000.0).clamp(0.0, 0.05);
+        let w = Self::OMEGA;
+        let x = self.angle - target;
+        let k = self.rate + w * x;
+        let e = (-w * dt).exp();
+        self.angle = target + (x + k * dt) * e;
+        self.rate = (self.rate - w * k * dt) * e;
+    }
+
+    /// The cached-sprite step this angle falls in.
+    pub fn bucket(&self) -> i32 {
+        (self.angle / TILT_STEP).round() as i32
+    }
+}
+
 /// Glide duration for a distance in px: clamp(220 + 0.12*dist, 260, 520) ms. Short hops still
 /// take about a quarter second, so each one reads as a deliberate move rather than a flick, and a
 /// cross-screen move stays about half a second.
@@ -624,15 +722,25 @@ pub fn glide_ms(dist: f64) -> f64 {
     (220.0 + 0.12 * dist).clamp(260.0, 520.0)
 }
 
+/// How far a glide bows out of the straight line, as a fraction of its length, and the cap in
+/// px. A hand never moves a mouse in a ruler-straight line; a gentle arc reads as free motion.
+const BEND: f64 = 0.10;
+const BEND_MAX: f64 = 70.0;
+
 /// Cubic Hermite glide ending at rest. From rest both tangents are zero, which makes it the
 /// ease-in-out cubic 3s² − 2s³: the arrow accelerates gently, peaks mid-way and settles without a
 /// jolt at either end. When retargeted mid-flight it starts from the current position with the
 /// current velocity as its tangent, so neither the position nor the speed jumps.
+///
+/// On top of that the path bows sideways by `bend · sin(π·e(s))`, with e the same ease-in-out
+/// progress. Its slope is zero at both ends, so the bow changes neither the start nor the end
+/// velocity, and it always bows upwards (or left for vertical moves), like a wrist's arc.
 #[derive(Clone, Copy, Debug)]
 pub struct Glide {
     p0: (f64, f64),
     m0: (f64, f64),
     pub p1: (f64, f64),
+    bend: (f64, f64),
     t0: u64,
     dur_ns: u64,
 }
@@ -658,20 +766,35 @@ impl Glide {
             vx *= cap / vl;
             vy *= cap / vl;
         }
-        Glide { p0: from, m0: (vx, vy), p1: to, t0: now, dur_ns: (dur * 1e9) as u64 }
+        // Unit normal that points up (or left when the move is vertical).
+        let bend = if dist > 1.0 {
+            let (mut nx, mut ny) = (dy / dist, -dx / dist);
+            if ny > 1e-9 || (ny.abs() <= 1e-9 && nx > 0.0) {
+                (nx, ny) = (-nx, -ny);
+            }
+            let amount = (BEND * dist).min(BEND_MAX);
+            (nx * amount, ny * amount)
+        } else {
+            (0.0, 0.0)
+        };
+        Glide { p0: from, m0: (vx, vy), p1: to, bend, t0: now, dur_ns: (dur * 1e9) as u64 }
     }
     fn s(&self, now: u64) -> f64 {
         (now.saturating_sub(self.t0) as f64 / self.dur_ns.max(1) as f64).clamp(0.0, 1.0)
     }
     pub fn pos(&self, now: u64) -> (f64, f64) {
         let s = self.s(now);
+        if s >= 1.0 {
+            return self.p1;
+        }
         let (s2, s3) = (s * s, s * s * s);
         let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
         let h10 = s3 - 2.0 * s2 + s;
         let h01 = -2.0 * s3 + 3.0 * s2;
+        let bow = (std::f64::consts::PI * smoothstep(s)).sin();
         (
-            h00 * self.p0.0 + h10 * self.m0.0 + h01 * self.p1.0,
-            h00 * self.p0.1 + h10 * self.m0.1 + h01 * self.p1.1,
+            h00 * self.p0.0 + h10 * self.m0.0 + h01 * self.p1.0 + bow * self.bend.0,
+            h00 * self.p0.1 + h10 * self.m0.1 + h01 * self.p1.1 + bow * self.bend.1,
         )
     }
     /// Velocity in px/s.
@@ -684,9 +807,11 @@ impl Glide {
         let d10 = 3.0 * s * s - 4.0 * s + 1.0;
         let d01 = -6.0 * s * s + 6.0 * s;
         let k = 1e9 / self.dur_ns.max(1) as f64;
+        // d/ds sin(π·e(s)) = π·cos(π·e)·e'(s), with e' = 6s − 6s².
+        let dbow = std::f64::consts::PI * (std::f64::consts::PI * smoothstep(s)).cos() * (6.0 * s - 6.0 * s * s);
         (
-            (d00 * self.p0.0 + d10 * self.m0.0 + d01 * self.p1.0) * k,
-            (d00 * self.p0.1 + d10 * self.m0.1 + d01 * self.p1.1) * k,
+            (d00 * self.p0.0 + d10 * self.m0.0 + d01 * self.p1.0 + dbow * self.bend.0) * k,
+            (d00 * self.p0.1 + d10 * self.m0.1 + d01 * self.p1.1 + dbow * self.bend.1) * k,
         )
     }
     pub fn done(&self, now: u64) -> bool {
@@ -717,6 +842,8 @@ mod tests {
         assert!(g.vel(g.dur_ns - 1).0.abs() < 1.0);
         let mid = g.dur_ns / 2;
         assert!((g.pos(mid).0 - 500.0).abs() < 1e-6);
+        // Half-way the path has bowed upwards by the full bend (10 % of 1000 px, capped at 70).
+        assert!((g.pos(mid).1 + 70.0).abs() < 1e-6, "bow {}", g.pos(mid).1);
         // Peak speed is 1.5x the average: 1000 px / 0.34 s * 1.5.
         assert!((g.vel(mid).0 - 1000.0 / 0.34 * 1.5).abs() < 1.0);
         assert_eq!(g.pos(g.dur_ns), (1000.0, 0.0));
@@ -781,5 +908,41 @@ mod tests {
         assert!(at(a.hot.0, a.hot.1 + 3) > 200, "outline right below the tip");
         assert!(at(a.hot.0 + 5, a.hot.1 + 15) > 250, "opaque body");
         assert!(at(a.w - 2, 2) < 10, "transparent corner");
+    }
+
+    #[test]
+    fn tilted_arrow_turns_around_its_tip_and_fits() {
+        let alpha = |a: &Sprite, x: i32, y: i32| a.px[((y * a.w + x) * 4 + 3) as usize];
+        let up = arrow(1.25);
+        for tilt in [-MAX_TILT, MAX_TILT] {
+            let a = arrow_tilted(1.25, tilt);
+            assert_eq!(a.hot, up.hot, "same hotspot");
+            assert!(alpha(&a, a.hot.0, a.hot.1) > 100, "tip stays on the hotspot");
+            // Nothing visible may touch the sprite edge, or the rotation would be clipped.
+            let edge = (0..a.w).flat_map(|i| [(i, 0), (i, a.h - 1), (0, i), (a.w - 1, i)]);
+            assert!(edge.map(|(x, y)| alpha(&a, x, y)).max().unwrap() < 8, "clipped at tilt {tilt}");
+        }
+        // Clockwise: the left edge (straight down when upright) swings to the left of the tip.
+        let cw = arrow_tilted(1.25, MAX_TILT);
+        let p = (up.hot.0 - 8, up.hot.1 + 16);
+        assert!(alpha(&cw, p.0, p.1) > 200 && alpha(&up, p.0, p.1) < 100);
+    }
+
+    #[test]
+    fn tilt_follows_motion_and_settles() {
+        assert!(motion_tilt(3000.0) > 0.5 && motion_tilt(-3000.0) < -0.5);
+        assert!(motion_tilt(1e9) <= MAX_TILT && motion_tilt(0.0) == 0.0);
+        for i in 0..2000 {
+            let v = idle_tilt(i as f64 * 0.01);
+            assert!((-0.03..=0.33).contains(&v), "idle tilt {v} at {i}");
+        }
+        let mut t = Tilt::default();
+        let mut peak: f64 = 0.0;
+        for _ in 0..60 {
+            t.step(0.2, 16.7);
+            peak = peak.max(t.angle);
+        }
+        assert!((t.angle - 0.2).abs() < 1e-3, "settled at {}", t.angle);
+        assert!(peak <= 0.2 + 1e-9, "no overshoot");
     }
 }

@@ -28,6 +28,7 @@ mod hooks;
 mod overlay;
 pub mod render;
 mod state;
+pub mod syscursor;
 
 pub use overlay::OverlayStats;
 use overlay::{Cmd, OverlayHandle};
@@ -46,6 +47,8 @@ pub struct ControlConfig {
     /// Takeover thresholds (env WINMCP_TAKEOVER_PX / WINMCP_TAKEOVER_UNITS, default 120, 40..=2000).
     pub takeover_px: u32,
     pub takeover_units: u32,
+    /// Hide the system pointer while the AI arrow is shown (env WINMCP_HIDE_CURSOR, default true).
+    pub hide_cursor: bool,
 }
 
 impl ControlConfig {
@@ -59,6 +62,7 @@ impl ControlConfig {
             cooldown_secs: env_f64("WINMCP_COOLDOWN_SECS", 0.3).clamp(0.0, 60.0),
             takeover_px: thr("WINMCP_TAKEOVER_PX"),
             takeover_units: thr("WINMCP_TAKEOVER_UNITS"),
+            hide_cursor: env_bool("WINMCP_HIDE_CURSOR", true),
         }
     }
 }
@@ -72,6 +76,7 @@ impl Default for ControlConfig {
             cooldown_secs: 0.3,
             takeover_px: 120,
             takeover_units: 120,
+            hide_cursor: true,
         }
     }
 }
@@ -462,6 +467,8 @@ fn watchdog(sh: Arc<Shared>) {
         let mut fx = Vec::new();
         if !healthy {
             sh.fast.fail_open();
+            // Failing open hands the desktop back: the user needs to see their pointer.
+            syscursor::restore();
             if !input_ok || !beat_ok {
                 sh.rotate.store(true, Release);
             }
@@ -541,6 +548,7 @@ impl Controller {
             px: cfg.takeover_px.clamp(40, 2000) as f64,
             units: cfg.takeover_units.clamp(40, 2000) as f64,
         };
+        syscursor::set_enabled(cfg.overlay && cfg.hide_cursor);
         let overlay = cfg.overlay.then(OverlayHandle::start);
         let (ntx, nrx) = unbounded();
         let (ttx, trx) = unbounded();
@@ -656,6 +664,7 @@ impl Controller {
             return;
         }
         sh.fast.fail_open();
+        syscursor::restore();
         hooks::quit(sh.input_tid.load(Acquire));
         *sh.wd.0.lock() = true;
         sh.wd.1.notify_all();
