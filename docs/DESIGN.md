@@ -26,7 +26,7 @@ Build: `cargo build --release` → `target/release/winmcp.exe`. No async runtime
 - Snapshot text tree (`desktop` → `window "..."` → elements with `(x,y) type "name"  [action: …]` meta). Ids now appear explicitly: `[#12] (x,y) button "Save"`.
 - Coordinates-or-id targeting for Click/Type/Scroll/Move; off-screen coordinates are rejected, not clamped.
 - Screenshot metadata lines (`Cursor Position`, `Screenshot Size` / `Original Size` + `Coordinate Scale` sentence, `Visible Displays`, `Screenshot Region`, `Screenshot Backend`). The image is capped at 1920×1080 (env `WINMCP_MAX_IMAGE`, default `1920x1080`).
-- The control lease: border visible while the AI acts, 15 s lease hold, physical input swallowed while armed, takeover by moving the mouse 120 px / 120 raw units or by Ctrl+Alt+Shift+Backspace, 0.3 s cooldowns, error JSON codes, `notifications/message` events `USER_CONTROL` / `AI_CONTROL_AVAILABLE`, fail-open watchdog, input ledger.
+- The control lease: border visible while the AI acts, 15 s lease hold, physical input swallowed while armed, takeover by moving the mouse 120 px / 120 raw units, by Esc, or by Ctrl+Alt+Shift+Backspace, 0.3 s cooldowns, error JSON codes, `notifications/message` events `USER_CONTROL` / `AI_CONTROL_AVAILABLE`, fail-open watchdog, input ledger.
 - Patches worth keeping: MOVE|ABSOLUTE|VIRTUALDESK mouse events; the UIA cycle cut by RuntimeId; private-use glyph stripping; foreground retry; tree element budget (`WINMCP_MAX_ELEMENTS`, default 500); process exclusion list (`WINMCP_EXCLUDE_PROCESSES`); the clipboard restore guard; the PowerShell environment merge from the registry; CREATE_NO_WINDOW.
 
 **Merge**

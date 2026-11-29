@@ -91,7 +91,7 @@ Wheel and button `point` events while armed in ai: swallowed, no state change. A
   7. Gate sets the contextvars `current_token=token` and `current_steps=StepCounter()`; `controller.checkpoint(token)` (fails if arming did not happen); `await call_next`.
   8. `finally`: reset the contextvars; `end_call(token)`: `_active_calls -= 1`; when it reaches 0 in ai or pending → `_lease_until = now + 15.0`.
 - **Lease hold**: the state stays `ai` (border visible, physical input swallowed) for **15 s after the last tool call finishes**, then the tick moves to ready and the border hides.
-- **End**: lease expiry; user takeover (mouse move ≥120 px or 120 raw units, or chord Ctrl+Alt+Shift+Backspace); fault → unavailable.
+- **End**: lease expiry; user takeover (mouse move ≥120 px or 120 raw units, Esc, or chord Ctrl+Alt+Shift+Backspace); fault → unavailable.
 - **`arm_visible(gen)`**: proceeds only if still ai, same generation, not paused, `_last_physical_event == _visual_event_stamp` (no physical input since the state change), nothing held, and not fast_takeover/pending/emergency. Then `ledger.enable()`, `_visual_armed=True`, `_deadline=now+1`, `_suppress=True`. It re-checks the stamp afterwards, and on a race undoes everything and calls `ledger.block_new()`.
 - **Per-step checkpoints** (in `desktop/service.py` input methods): `checkpoint_current()` before every injected step and `record_step_current()` after it. Steps are a click, each typed character, each wheel notch, each drag/move interpolation step, and each multi_select click. `checkpoint(token)` raises `ControlBlocked("CONTROL_PREEMPTED", status + {"executed_steps": n})` unless state=ai, generation==token, no fast_takeover/pending/rotating/emergency, and `_suppress`.
 - `ControlStatus` tool: `{"state","generation","wait_seconds"}` dict; read-only; bypasses the gate (does not extend the lease). It is always kept by the `--tools`/`--exclude-tools` filters.
@@ -466,7 +466,7 @@ Today there is only the 88 px orange halo following the real cursor at 20 Hz. Pr
 ### 7.7 Behaviour to preserve exactly
 
 - Every tool except `ControlStatus` is gated and serialised. The lease holds for 15 s after the last call. Cooldowns are 0.3 s (user idle) and 0.3 s (pending settle). Takeover thresholds are 120 px / 120 raw units (configurable 40..2000).
-- Takeover chord **Ctrl+Alt+Shift+Backspace**; its keys stay swallowed until released.
+- Force-stop key **Esc** (alone) and takeover chord **Ctrl+Alt+Shift+Backspace**; their keys stay swallowed until released.
 - Injected input passes the hooks (`LLMHF_INJECTED`/`LLKHF_INJECTED`). Raw input ignores `hDevice==NULL` and absolute moves.
 - Physical input is swallowed only while `suppress && now <= deadline`, and the deadline is renewed only by a healthy watchdog every 250 ms. Any fault fails open.
 - Ledger semantics: record before inject, no injected up if the user's physical down was delivered, and `enable()` refuses while holds remain.

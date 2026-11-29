@@ -35,6 +35,7 @@ const QUEUE_CAP: usize = 4096;
 const ROTATE_NS: u64 = 5 * SEC;
 
 const VK_BACK: u8 = 0x08;
+const VK_ESCAPE: u8 = 0x1B;
 
 struct Ctx {
     sh: Arc<Shared>,
@@ -85,6 +86,14 @@ pub(crate) fn key_decide(f: &Fast, now: u64, vk: u8, down: bool) -> (bool, Optio
         return (true, None);
     }
     let swallowing = f.swallowing(now);
+    // Esc alone is the force-stop key: it takes over at once, like the chord.
+    if down && vk == VK_ESCAPE && !was_down && swallowing && !f.fast_takeover.load(Acquire) {
+        f.quarantine.set(vk, true);
+        f.fast_takeover.store(true, Release);
+        f.suppress.store(false, Release);
+        f.ledger_blocked.store(true, Release);
+        return (true, Some(Ev::Hotkey));
+    }
     if down && vk == VK_BACK && !was_down && swallowing && !f.fast_takeover.load(Acquire) {
         let mut held = [false; 3];
         for i in 0..=255u8 {
@@ -485,6 +494,22 @@ mod tests {
         assert!(key_decide(&f, t, 0xA2, false).0);
         assert!(!f.quarantine.test(0xA2));
         assert!(!key_decide(&f, t, 0x41, true).0);
+    }
+
+    #[test]
+    fn escape_force_stops() {
+        let (f, t) = armed();
+        let (s, ev) = key_decide(&f, t, VK_ESCAPE, true);
+        assert!(s);
+        assert_eq!(ev, Some(Ev::Hotkey));
+        assert!(f.fast_takeover.load(Relaxed) && !f.suppress.load(Relaxed));
+        // the Esc up stays swallowed, then input flows to the user
+        assert!(key_decide(&f, t, VK_ESCAPE, false).0);
+        assert!(!f.quarantine.test(VK_ESCAPE));
+        assert!(!key_decide(&f, t, 0x41, true).0);
+        // not armed: Esc is an ordinary key
+        let g = Fast::new(|_| false);
+        assert_eq!(key_decide(&g, t, VK_ESCAPE, true), (false, Some(Ev::Key { down: true, delivered: true })));
     }
 
     #[test]
