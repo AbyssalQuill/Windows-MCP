@@ -162,7 +162,7 @@ fn main() {
         save("arrow_ripple.png", 160, 160, &grab(q.x - 60, q.y - 60, 160, 160));
     }
     at(2600);
-    gate.pointer(PointerEvent::Drag { from: p(-200, 100), to: p(20, 20) });
+    gate.pointer(PointerEvent::Drag { from: p(-200, 100), to: p(20, 20), ms: 400 });
     at(3200);
     ctl.capture_pulse();
     at(3700);

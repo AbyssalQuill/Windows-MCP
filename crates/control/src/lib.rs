@@ -435,9 +435,30 @@ impl Gate for CallGate {
     fn pointer(&self, ev: PointerEvent) {
         if let Some(sh) = self.sh.upgrade() {
             if let Some(o) = &sh.overlay {
-                o.send(Cmd::Pointer(ev, wm_core::win::cursor_pos()));
+                o.send_pointer(ev, wm_core::win::cursor_pos());
             }
         }
+    }
+    fn approach(&self, p: wm_core::Point) -> Result<(), GateError> {
+        let Some(sh) = self.sh.upgrade() else { return Err(gone()) };
+        let Some(o) = &sh.overlay else { return Ok(()) };
+        let seq = o.send_pointer(PointerEvent::Move(p), wm_core::win::cursor_pos());
+        if render::cursor_speed() == render::CursorSpeed::Instant {
+            return Ok(());
+        }
+        // Wait for the arrow in short slices, so a takeover stops the call at once. The cap is
+        // well past the longest glide: a stalled overlay must never hang the tool.
+        let end = std::time::Instant::now() + Duration::from_millis(1500);
+        while !o.wait_arrived(seq, Duration::from_millis(15)) && std::time::Instant::now() < end {
+            self.checkpoint()?;
+        }
+        // The brief, slightly uneven pause of a hand settling before it presses.
+        std::thread::sleep(Duration::from_millis(60 + now_ns() / 1_000 % 50));
+        self.checkpoint()
+    }
+    fn animated(&self) -> bool {
+        render::cursor_speed() == render::CursorSpeed::Normal
+            && self.sh.upgrade().is_some_and(|sh| sh.overlay.is_some())
     }
 }
 

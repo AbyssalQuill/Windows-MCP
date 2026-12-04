@@ -5,8 +5,8 @@
 - **See the desktop:** Get PNG or JPEG screenshots of a monitor, region, or window. Claude windows are hidden by default; pass `hide: []` to include them.
 - **Work with accessible controls:** `Snapshot` returns a Windows UI Automation tree with element IDs. Use an ID from the latest snapshot or pass physical screen coordinates to pointer tools. `Actions` batches steps into one call.
 - **Share control:** An orange border marks the active lease, the AI pointer shows where actions land, and captures briefly brighten the border. Press **Esc** to force-stop the AI at once (the chord Ctrl+Alt+Shift+Backspace does the same), or move the mouse deliberately to take over. Use `Control` with `action: "release"` to end a lease from the client.
-- **One pointer on screen:** While the AI works, the system pointer is hidden and a rounded white-gold arrowhead stands in for it. The arrow glides along a gentle arc, leans into its motion by up to about 52 degrees, and nods now and then while it waits. Your pointer returns the moment you take over or the lease ends, and a small guard process brings it back even if the server is killed (`WINMCP_HIDE_CURSOR=0` keeps the system pointer visible).
-- **Pick the pointer speed:** The AI pointer has two speeds. `normal` (the default) glides with an ease-in-out curve in 260 to 520 ms, depending on the distance, so the eye can follow it; a run of queued clicks speeds it up so it never trails far behind. `instant` jumps straight to each point. Switch at any time with `Control` `{"action": "cursor_speed", "speed": "instant"}`, or set the default with `WINMCP_CURSOR_SPEED`. The pointer is only drawn on top of the screen: real input never waits for it in either mode.
+- **One pointer on screen:** While the AI works, the system pointer is hidden and a rounded white-gold arrowhead stands in for it. It moves in a straight line at a human pace, turns to face where it is heading, dips when it presses, and nods now and then while it waits. Your pointer returns the moment you take over or the lease ends, and a small guard process brings it back even if the server is killed (`WINMCP_HIDE_CURSOR=0` keeps the system pointer visible).
+- **Look first, then click:** In the `normal` speed (default) the real click, scroll or drag is sent only after the AI pointer has arrived and settled (220 to 620 ms of travel by distance, plus a 60 to 110 ms pause), so what you see is what happens. `instant` jumps and acts at once. Switch at any time with `Control` `{"action": "cursor_speed", "speed": "instant"}`, or set the default with `WINMCP_CURSOR_SPEED`.
 - **Use local tools:** `App`, `Browser`, and `Terminal` operate windows, browsers, and shells. PowerShell, file, process, clipboard, and registry tools are also available.
 
 ## Build and connect
@@ -39,7 +39,7 @@ Start a fresh MCP session after changing the configuration. Try `Control` with `
 | `WINMCP_MAX_ELEMENTS` | `500` | Maximum number of UI Automation elements per snapshot. |
 | `WINMCP_LEASE_SECS` | `15` | How long the lease stays active after the last desktop call. |
 | `WINMCP_BLOCK_INPUT` | `true` | Pause physical input during an active lease. |
-| `WINMCP_CURSOR_SPEED` | `normal` | AI pointer speed: `normal` (smooth glide) or `instant` (jumps). |
+| `WINMCP_CURSOR_SPEED` | `normal` | AI pointer speed: `normal` (straight glide, input waits for it) or `instant` (jumps). |
 | `WINMCP_HIDE_CURSOR` | `true` | Hide the system pointer while the AI arrow is shown. |
 
 ## Verify locally

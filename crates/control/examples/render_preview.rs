@@ -182,14 +182,14 @@ fn main() {
         blit(&mut asheet, aw, i * (n * z + 4), 0, &zt, n * z, n * z);
     }
     save("arrow.png", aw, n * z, &asheet);
-    // Head tilts: full left, half left, upright, half right, full right (3x, light background).
+    // Head rotation: a full turn in 45 degree steps (3x, light background).
     {
         let z = 3usize;
-        let tilts = [-1.0, -0.5, 0.0, 0.5, 1.0].map(|k| k * render::MAX_TILT);
+        let tilts: [f64; 8] = std::array::from_fn(|i| i as f64 * std::f64::consts::FRAC_PI_4);
         let tw = (n * z + 4) * tilts.len();
         let mut tsheet = vec![128u8; tw * n * z * 3];
         for (i, &tilt) in tilts.iter().enumerate() {
-            let sp = render::arrow_tilted(1.25, tilt);
+            let sp = render::arrow_pose(1.25, tilt, 1.0, (0.0, 0.0));
             let mut tile: Vec<u8> = (0..n * n).flat_map(|_| [246u8, 246, 246]).collect();
             over(&mut tile, n, 0, 0, n, n, &sp.px, 1.0);
             let zt = crop(&tile, n, 0, 0, n, n, z);
@@ -255,5 +255,5 @@ fn main() {
         render::ripple(&mut rbuf, n as i32, 1.25, &[i as f64 / 60.0]);
         v.push(t.elapsed().as_secs_f64() * 1e3);
     }
-    println!("arrow sprite render {:.2} ms (once per DPI), ripple frame {:.3} ms", arrow_ms, median(v));
+    println!("arrow sprite render {:.2} ms (per moving frame), ripple frame {:.3} ms", arrow_ms, median(v));
 }

@@ -22,6 +22,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
+use wm_core::geom::glide_ms;
 use wm_core::{Monitor, Point, PointerEvent};
 
 use crate::hooks::WM_WAKE;
@@ -32,7 +33,7 @@ use crate::state::{MS, SEC, St, now_ns};
 pub(crate) enum Cmd {
     State(St, u64),
     Pulse,
-    Pointer(PointerEvent, Point),
+    Pointer(PointerEvent, Point, u64),
     Stop,
 }
 
@@ -75,6 +76,10 @@ pub(crate) struct OverlayHandle {
     pub arm: OnceLock<Box<dyn Fn(u64) + Send + Sync>>,
     stats: Mutex<(OverlayStats, VecDeque<f64>)>,
     hwnds: Mutex<Vec<isize>>,
+    /// Number of the last pointer command sent, and of the last one the arrow has reached.
+    sent: AtomicU64,
+    arrived: Mutex<u64>,
+    arrived_cv: Condvar,
 }
 
 impl OverlayHandle {
@@ -93,6 +98,9 @@ impl OverlayHandle {
             arm: OnceLock::new(),
             stats: Mutex::new((OverlayStats::default(), VecDeque::with_capacity(512))),
             hwnds: Mutex::new(Vec::new()),
+            sent: AtomicU64::new(0),
+            arrived: Mutex::new(0),
+            arrived_cv: Condvar::new(),
         });
         let h2 = h.clone();
         let spawned = std::thread::Builder::new().name("wm-control-overlay".into()).spawn(move || {
@@ -107,6 +115,7 @@ impl OverlayHandle {
             h2.alive.store(false, Release);
             h2.visible.store(false, Release);
             h2.shown_cv.notify_all();
+            h2.arrived_cv.notify_all();
             h2.aff_cv.notify_all();
         });
         if spawned.is_err() {
@@ -121,6 +130,30 @@ impl OverlayHandle {
             if tid != 0 {
                 let _ = unsafe { PostThreadMessageW(tid, WM_WAKE, WPARAM(0), LPARAM(0)) };
             }
+        }
+    }
+
+    /// Send a pointer event; the returned number can be passed to `wait_arrived`.
+    pub fn send_pointer(&self, ev: PointerEvent, cursor: Point) -> u64 {
+        let seq = self.sent.fetch_add(1, AcqRel) + 1;
+        self.send(Cmd::Pointer(ev, cursor, seq));
+        seq
+    }
+
+    /// True once the arrow has finished pointer command `seq` (or the overlay is gone).
+    pub fn wait_arrived(&self, seq: u64, timeout: Duration) -> bool {
+        let mut g = self.arrived.lock();
+        if *g < seq && self.alive.load(Acquire) {
+            let _ = self.arrived_cv.wait_for(&mut g, timeout);
+        }
+        *g >= seq || !self.alive.load(Acquire)
+    }
+
+    fn arrive(&self, seq: u64) {
+        let mut g = self.arrived.lock();
+        if seq > *g {
+            *g = seq;
+            self.arrived_cv.notify_all();
         }
     }
 
@@ -565,25 +598,21 @@ struct MonLayers {
     mon: Monitor,
 }
 
-struct Target {
-    p: (f64, f64),
-    rings: u8,
-}
-
 struct Arrow {
     layer: Option<Layer>,
     sprite_scale: f64,
     hot: (i32, i32),
     in_lease: bool,
     pos: (f64, f64),
-    glide: Option<(Glide, u8)>,
-    queue: VecDeque<Target>,
+    /// The glide in flight and the pointer command it answers.
+    glide: Option<(Glide, u64)>,
+    /// A drag is in flight (the head stays pressed).
+    dragging: bool,
+    press_t: Option<u64>,
     alpha: Anim,
-    /// Head tilt, the sprite step on screen, and rotated sprites rendered so far at this scale.
+    /// Head rotation, and the pose of the bitmap on screen: angle, size, sub-pixel offset.
     tilt: render::Tilt,
-    bucket: i32,
-    sprites: std::collections::HashMap<i32, Vec<u8>>,
-    prerender: Option<std::sync::mpsc::Receiver<(i32, Vec<u8>)>>,
+    drawn: (f64, f64, (f64, f64)),
     /// When the arrow last came to rest (drives the idle nod).
     rest_since: u64,
 }
@@ -658,24 +687,7 @@ impl Ov {
             self.arrow.layer = Some(l);
             self.arrow.hot = sp.hot;
             self.arrow.sprite_scale = scale;
-            // Render every tilt step on a helper thread (about 0.9 ms each, once per DPI). The
-            // overlay thread must keep its heartbeat, so it only collects finished sprites in
-            // frame(), and draws a missing one itself in the rare case a glide gets there first.
-            self.arrow.sprites.clear();
-            self.arrow.sprites.insert(0, sp.px);
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.arrow.prerender = Some(rx);
-            let _ = std::thread::Builder::new().name("wm-control-arrow-sprites".into()).spawn(move || {
-                let max = (render::MAX_TILT / render::TILT_STEP).ceil() as i32 + 1;
-                // Nearest steps first: those are the ones the next glide reaches soonest.
-                for b in (1..=max).flat_map(|b| [b, -b]) {
-                    let px = render::arrow_tilted(scale, b as f64 * render::TILT_STEP).px;
-                    if tx.send((b, px)).is_err() {
-                        return;
-                    }
-                }
-            });
-            self.arrow.bucket = 0;
+            self.arrow.drawn = (0.0, 1.0, (0.0, 0.0));
         }
     }
 
@@ -801,8 +813,7 @@ impl Ov {
             }
         }
         self.arrow.in_lease = false;
-        self.arrow.glide = None;
-        self.arrow.queue.clear();
+        self.drop_motion();
         self.arrow.tilt = render::Tilt::default();
         syscursor::restore();
         self.visible = false;
@@ -857,7 +868,7 @@ impl Ov {
                     _ => {
                         self.vis.go(0.0, 180.0);
                         self.arrow.alpha.go(0.0, 180.0);
-                        self.arrow.queue.clear();
+                        self.drop_motion();
                         syscursor::restore();
                     }
                 }
@@ -868,8 +879,9 @@ impl Ov {
                     self.pulse = Some((now, lvl));
                 }
             }
-            Cmd::Pointer(ev, cursor) => {
+            Cmd::Pointer(ev, cursor, seq) => {
                 if !self.visible || self.mode != St::Ai {
+                    self.h.arrive(seq);
                     return true;
                 }
                 if !self.arrow.in_lease {
@@ -893,11 +905,19 @@ impl Ov {
                 }
                 let pt = |p: Point| (p.x as f64, p.y as f64);
                 match ev {
-                    PointerEvent::Move(p) => self.target(pt(p), 0, now),
-                    PointerEvent::Click { p, count, .. } => self.target(pt(p), count.clamp(1, 3), now),
-                    PointerEvent::Drag { from, to } => {
-                        self.target(pt(from), 0, now);
-                        self.target(pt(to), 0, now);
+                    PointerEvent::Move(p) => self.target(pt(p), None, seq, now),
+                    PointerEvent::Click { p, count, .. } => {
+                        // `approach` has brought the arrow here; this is the press itself.
+                        self.drop_motion();
+                        self.arrow.pos = pt(p);
+                        self.arrow.rest_since = now;
+                        self.arrow.press_t = Some(now);
+                        self.start_ripple(pt(p), count.clamp(1, 3), now);
+                        self.h.arrive(seq);
+                    }
+                    PointerEvent::Drag { from, to, ms } => {
+                        self.arrow.pos = pt(from);
+                        self.target(pt(to), Some(ms), seq, now);
                     }
                 }
             }
@@ -905,34 +925,33 @@ impl Ov {
         true
     }
 
-    fn target(&mut self, p: (f64, f64), rings: u8, now: u64) {
-        if render::cursor_speed() == render::CursorSpeed::Instant {
-            // Instant: no glide and no queue; frame() moves the layer on its next pass.
-            let a = &mut self.arrow;
+    /// Start a straight glide to `p`; `drag_ms` gives the exact duration of a held drag.
+    fn target(&mut self, p: (f64, f64), drag_ms: Option<u64>, seq: u64, now: u64) {
+        let a = &mut self.arrow;
+        let dist = (p.0 - a.pos.0).hypot(p.1 - a.pos.1);
+        if dist < 1.5 || render::cursor_speed() == render::CursorSpeed::Instant {
             a.glide = None;
-            a.queue.clear();
+            a.dragging = false;
             a.pos = p;
             a.rest_since = now;
-            if rings > 0 {
-                self.start_ripple(p, rings, now);
-            }
+            self.h.arrive(seq);
             return;
         }
-        let a = &mut self.arrow;
-        match &a.glide {
-            Some((g, r)) if !g.done(now) => {
-                if *r == 0 && a.queue.is_empty() {
-                    let (pos, vel) = (g.pos(now), g.vel(now));
-                    a.glide = Some((Glide::new(pos, vel, p, now), rings));
-                } else {
-                    if a.queue.len() >= 8 {
-                        a.queue.pop_front();
-                    }
-                    a.queue.push_back(Target { p, rings });
-                }
-            }
-            _ => a.glide = Some((Glide::new(a.pos, (0.0, 0.0), p, now), rings)),
-        }
+        a.dragging = drag_ms.is_some();
+        let glide = match drag_ms {
+            // A held drag turns only slightly: the hand is busy pulling.
+            Some(ms) => Glide::new(a.pos, p, ms as f64, 0.3, now),
+            None => Glide::new(a.pos, p, glide_ms(dist), 1.0, now),
+        };
+        a.glide = Some((glide, seq));
+    }
+
+    /// Forget the glide in flight and release anyone waiting for it.
+    fn drop_motion(&mut self) {
+        self.arrow.glide = None;
+        self.arrow.dragging = false;
+        self.arrow.press_t = None;
+        self.h.arrive(self.h.sent.load(Acquire));
     }
 
     fn start_ripple(&mut self, p: (f64, f64), rings: u8, now: u64) {
@@ -966,23 +985,16 @@ impl Ov {
             self.render_border(now);
         }
         // Arrow glide.
-        let mut arrived: Option<((f64, f64), u8)> = None;
-        let mut vx = 0.0;
-        if let Some((g, r)) = self.arrow.glide {
+        let mut arrived = None;
+        let mut facing = None;
+        if let Some((g, seq)) = self.arrow.glide {
             self.arrow.pos = g.pos(now);
-            vx = g.vel(now).0;
+            facing = Some(g.facing(now));
             if g.done(now) {
-                self.arrow.pos = g.p1;
+                self.arrow.glide = None;
+                self.arrow.dragging = false;
                 self.arrow.rest_since = now;
-                arrived = Some((g.p1, r));
-                let next = self.arrow.queue.pop_front();
-                let backlog = self.arrow.queue.len();
-                self.arrow.glide = next.map(|t| (Glide::paced(g.p1, (0.0, 0.0), t.p, now, backlog), t.rings));
-            }
-        }
-        if let Some((p, r)) = arrived {
-            if r > 0 {
-                self.start_ripple(p, r, now);
+                arrived = Some(seq);
             }
         }
         let vis = render::smoothstep(self.vis.v);
@@ -990,41 +1002,39 @@ impl Ov {
         let (hx, hy) = self.arrow.hot;
         let pos = self.arrow.pos;
         let hide_arrow = self.arrow.alpha.settled() && self.arrow.alpha.v == 0.0;
-        // Head tilt: lean into the motion while gliding, idle nod at rest.
-        let target = if self.arrow.glide.is_some() {
-            render::motion_tilt(vx)
-        } else {
-            render::idle_tilt(now.saturating_sub(self.arrow.rest_since) as f64 / 1e9)
-        };
+        // Head: face the way it travels, then swing back; an idle nod at rest.
+        let target = facing
+            .unwrap_or_else(|| render::idle_tilt(now.saturating_sub(self.arrow.rest_since) as f64 / 1e9));
         self.arrow.tilt.step(target, dt);
-        let bucket = self.arrow.tilt.bucket();
-        let scale = self.arrow.sprite_scale;
-        let a = &mut self.arrow;
-        if let Some(rx) = &a.prerender {
-            loop {
-                match rx.try_recv() {
-                    Ok((b, px)) => {
-                        a.sprites.entry(b).or_insert(px);
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        a.prerender = None;
-                        break;
-                    }
-                }
+        let mut size = if self.arrow.dragging { 0.9 } else { 1.0 };
+        if let Some(t0) = self.arrow.press_t {
+            let ms = now.saturating_sub(t0) as f64 / 1e6;
+            if ms < render::PRESS_MS {
+                size = render::press_size(ms);
+            } else {
+                self.arrow.press_t = None;
             }
         }
+        let angle = self.arrow.tilt.angle;
+        let scale = self.arrow.sprite_scale;
+        let a = &mut self.arrow;
         if let Some(l) = &mut a.layer {
             if l.shown {
-                let (x, y) = (pos.0.round() as i32 - hx, pos.1.round() as i32 - hy);
-                if bucket != a.bucket {
-                    let px = a
-                        .sprites
-                        .entry(bucket)
-                        .or_insert_with(|| render::arrow_tilted(scale, bucket as f64 * render::TILT_STEP).px);
-                    l.buf().copy_from_slice(px);
+                // The window sits on whole pixels; the fraction goes into the bitmap, so slow
+                // movement does not step.
+                let (fx, fy) = (pos.0.floor(), pos.1.floor());
+                let off = (pos.0 - fx, pos.1 - fy);
+                let (x, y) = (fx as i32 - hx, fy as i32 - hy);
+                let (da, ds, doff) = a.drawn;
+                let changed = render::wrap_angle(angle - da).abs() > 0.005
+                    || (size - ds).abs() > 0.004
+                    || (off.0 - doff.0).abs() > 0.12
+                    || (off.1 - doff.1).abs() > 0.12;
+                if changed {
+                    let sp = render::arrow_pose(scale, angle, size, (off.0 as f32, off.1 as f32));
+                    l.buf().copy_from_slice(&sp.px);
                     l.push_at(a_sca, x, y);
-                    a.bucket = bucket;
+                    a.drawn = (angle, size, off);
                 } else {
                     l.move_to(x, y);
                     l.alpha(a_sca);
@@ -1033,6 +1043,10 @@ impl Ov {
                     l.hide();
                 }
             }
+        }
+        // Report arrival only after the frame that shows the arrow on its target.
+        if let Some(seq) = arrived {
+            self.h.arrive(seq);
         }
         // Ripples.
         if !self.ripple.starts.is_empty() {
@@ -1087,12 +1101,11 @@ fn run(h: Arc<OverlayHandle>, rx: Receiver<Cmd>) {
             in_lease: false,
             pos: (0.0, 0.0),
             glide: None,
-            queue: VecDeque::new(),
+            dragging: false,
+            press_t: None,
             alpha: Anim { v: 0.0, target: 0.0, rate: 0.01 },
             tilt: render::Tilt::default(),
-            bucket: 0,
-            sprites: std::collections::HashMap::new(),
-            prerender: None,
+            drawn: (0.0, 1.0, (0.0, 0.0)),
             rest_since: 0,
         },
         ripple: Ripple { layer: None, scale: 0.0, starts: Vec::new() },

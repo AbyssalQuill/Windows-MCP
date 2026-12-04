@@ -23,6 +23,19 @@ impl std::fmt::Display for Point {
     }
 }
 
+/// How a hand reaches a target: the minimum-jerk profile with a mild time warp, so the speed
+/// starts and ends at zero, peaks a little before half-way and settles over a longer tail.
+/// `t` and the result are fractions in 0..=1.
+pub fn human_ease(t: f64) -> f64 {
+    let u = t.clamp(0.0, 1.0).powf(0.85);
+    u * u * u * (10.0 + u * (6.0 * u - 15.0))
+}
+
+/// Pointer travel time for a distance in px, growing with its logarithm (Fitts's law).
+pub fn glide_ms(dist: f64) -> f64 {
+    (150.0 + 75.0 * (1.0 + dist.max(0.0) / 30.0).log2()).clamp(220.0, 620.0)
+}
+
 /// Half-open rectangle: `left <= x < right`, `top <= y < bottom`
 /// (same convention as Win32 `RECT`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

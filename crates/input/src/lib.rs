@@ -17,6 +17,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
 };
+use wm_core::geom::{glide_ms, human_ease};
 use wm_core::{Gate, HoldKind, Point, PointerEvent, Rect};
 
 pub mod clipboard;
@@ -130,12 +131,12 @@ fn gate_err(e: wm_core::GateError) -> anyhow::Error {
     anyhow::Error::new(e)
 }
 
-/// Move the real cursor (single absolute move event). Reports PointerEvent::Move.
+/// Move the real cursor (single absolute move event), once the AI pointer has got there.
 pub fn move_to(gate: &dyn Gate, p: Point) -> anyhow::Result<()> {
     let v = wm_core::win::virtual_screen();
     check_point(p, v)?;
     gate.checkpoint().map_err(gate_err)?;
-    gate.pointer(PointerEvent::Move(p));
+    gate.approach(p).map_err(gate_err)?;
     send(&[abs_move(p, v, MOUSE_EVENT_FLAGS(0))])?;
     gate.record_step();
     Ok(())
@@ -161,8 +162,8 @@ pub fn click(gate: &dyn Gate, p: Point, button: Button, count: u32, modifiers: &
     check_point(p, v)?;
     let mods = modifier_vks(modifiers)?;
     gate.checkpoint().map_err(gate_err)?;
+    gate.approach(p).map_err(gate_err)?;
     if count == 0 {
-        gate.pointer(PointerEvent::Move(p));
         send(&[abs_move(p, v, MOUSE_EVENT_FLAGS(0))])?;
         gate.record_step();
         return Ok(());
@@ -208,7 +209,7 @@ pub fn scroll(gate: &dyn Gate, at: Option<Point>, direction: &str, notches: u32)
     gate.checkpoint().map_err(gate_err)?;
     let mut ev = Vec::with_capacity(notches as usize + 1);
     if let Some(p) = at {
-        gate.pointer(PointerEvent::Move(p));
+        gate.approach(p).map_err(gate_err)?;
         ev.push(abs_move(p, v, MOUSE_EVENT_FLAGS(0)));
     }
     for _ in 0..notches.min(200) {
@@ -234,16 +235,12 @@ fn sleep_until(t: Instant) {
     }
 }
 
-fn ease_in_out(t: f64) -> f64 {
-    if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 }
-}
-
 /// Drag interpolation points (excluding the start, including `to`), one per ~8 ms.
 pub fn drag_path(from: Point, to: Point, duration_ms: u64) -> Vec<Point> {
     let steps = (duration_ms / 8).clamp(1, 1250) as usize;
     (1..=steps)
         .map(|i| {
-            let t = ease_in_out(i as f64 / steps as f64);
+            let t = human_ease(i as f64 / steps as f64);
             Point::new(
                 from.x + ((to.x - from.x) as f64 * t).round() as i32,
                 from.y + ((to.y - from.y) as f64 * t).round() as i32,
@@ -253,14 +250,17 @@ pub fn drag_path(from: Point, to: Point, duration_ms: u64) -> Vec<Point> {
 }
 
 /// Left-button drag from `from` to `to` with interpolated MOVE events
-/// (button held, hold id "mouse:left"). `duration_ms` None = fast default (~40 ms).
+/// (button held, hold id "mouse:left"). `duration_ms` None = a human pace when the AI pointer
+/// is animated, else a fast ~40 ms.
 pub fn drag(gate: &dyn Gate, from: Point, to: Point, duration_ms: Option<u64>) -> anyhow::Result<()> {
     let v = wm_core::win::virtual_screen();
     check_point(from, v)?;
     check_point(to, v)?;
-    let dur = duration_ms.unwrap_or(40).min(10_000);
+    let animated = gate.animated();
+    let paced = if animated { glide_ms(from.dist(to)).round() as u64 } else { 40 };
+    let dur = duration_ms.unwrap_or(paced).min(10_000);
     gate.checkpoint().map_err(gate_err)?;
-    gate.pointer(PointerEvent::Drag { from, to });
+    gate.approach(from).map_err(gate_err)?;
     gate.hold_begin("mouse:left", HoldKind::Mouse(0)).map_err(gate_err)?;
     let release = |p: Point| -> anyhow::Result<()> {
         if gate.hold_end("mouse:left") {
@@ -273,6 +273,11 @@ pub fn drag(gate: &dyn Gate, from: Point, to: Point, duration_ms: Option<u64>) -
         return Err(e);
     }
     gate.record_step();
+    if animated {
+        // A hand presses, then starts to pull.
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    gate.pointer(PointerEvent::Drag { from, to, ms: dur });
     let path = drag_path(from, to, dur);
     let t0 = Instant::now();
     let step = Duration::from_micros(dur * 1000 / path.len() as u64);

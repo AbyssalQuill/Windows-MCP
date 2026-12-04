@@ -39,8 +39,8 @@ pub enum PointerEvent {
     Move(Point),
     /// The AI clicked at `p` with `button` (0=left,1=right,2=middle), `count` clicks.
     Click { p: Point, button: u8, count: u8 },
-    /// Drag started at `from`, will end at `to`.
-    Drag { from: Point, to: Point },
+    /// Drag started at `from`, ends at `to` after `ms` milliseconds.
+    Drag { from: Point, to: Point, ms: u64 },
 }
 
 pub trait Gate: Send + Sync {
@@ -55,6 +55,16 @@ pub trait Gate: Send + Sync {
     fn hold_end(&self, id: &'static str) -> bool;
     /// Visual feedback hook (AI pointer animation). Must never block.
     fn pointer(&self, ev: PointerEvent);
+    /// Glide the AI pointer to `p` and return once it is there, so the real input that follows
+    /// lands under it. Fails like `checkpoint` if control is lost while waiting. Without an
+    /// animated pointer it returns at once.
+    fn approach(&self, _p: Point) -> Result<(), GateError> {
+        Ok(())
+    }
+    /// Whether the AI pointer is animated, so drags should run at a visible, human pace.
+    fn animated(&self) -> bool {
+        false
+    }
 }
 
 /// Gate that allows everything (tests, examples, non-lease tools).
